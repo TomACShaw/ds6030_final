@@ -1,9 +1,10 @@
 ---
-title: "DS 6030 Progress Report Code"
+title: "DS 6030 Final Presentation Code"
 subtitle: "Richter's Predictor: Modeling Earthquake Damage"
 author: "Group 6"
 format: html
 execute:
+  eval: false
   echo: true
   warning: false
   message: false
@@ -11,9 +12,18 @@ execute:
 
 Group 6 
 
-Project 3: Richter Earthquake 
+Richter Earthquake: predicting building damage after the 2015 Gorkha earthquake.
 
 Members: Alex Chang (kqu3zr), Dan Clark (gfv6yd), Gina Mancuso (gmv9yu), Kris Miller(jvh9td), Tom Shaw (tas7ap) 
+
+This code file accompanies the final presentation. The final tables render
+from the saved results transcribed below; model training and tuning do not
+rerun during a routine render. To reproduce a model, run its code from the
+team repository root after running Data Setup and Preprocessing. Keep the
+repository's `data/`, `shared/`, `models/`, and `results/` folders available.
+The holdout is separate from model selection.
+
+# Data Setup and Preprocessing
 
 ```{r data_setup}
 #| message: false
@@ -28,6 +38,7 @@ set.seed(42)  # global random seed
 # --- LOAD AND JOIN CSVs -------------------------------------------------------
 
 # Read both CSV files
+# Dataset source: DS-6030 Richter Earthquake project (see References).
 values_raw <- read_csv(here("data", "raw", "train_values.csv"),
   show_col_types = FALSE)
 
@@ -43,6 +54,7 @@ data <- values_raw |>
 stopifnot(nrow(data) == nrow(values_raw))
 
 # Save to "data/processed" for further processing and modeling
+dir.create(here("data", "processed"), recursive = TRUE, showWarnings = FALSE)
 saveRDS(data, here("data", "processed", "earthquake.rds"))
 ```
 
@@ -95,13 +107,10 @@ base_recipe <- recipe(damage_grade ~ ., data = train_data) |>
 # --- SAVE OBJECTS -------------------------------------------------------------
 
 # Save to "data/processed" to ensure identical data loading in each model script
-#save(
-#  base_recipe,
-#  folds,
-#  train_data,
-#  test_data,
-#  file = "data/processed/split_data.RData"
-#)
+save(
+  base_recipe, folds, train_data, test_data,
+  file = here("data", "processed", "split_data.RData")
+)
 ```
 
 ```{r eda}
@@ -345,6 +354,11 @@ The selected multinomial candidate achieved QWK = 0.6125, accuracy = 0.7249,
 macro F1 = 0.6857, and macro recall = 0.6984. The ordinal sensitivity model
 achieved a lower QWK of 0.6019 and did not improve QWK in any of the five
 paired validation folds, so the multinomial formulation was retained.
+
+In the geography experiment, pooled out-of-fold QWK rose from 0.5288
+with level 1 alone to 0.5840 with smoothed level 2 and 0.6114 with
+smoothed levels 2 and 3. Retuning brought it to 0.6125. The main gain
+came from adding the smaller geographic areas, not from retuning.
 
 ```{r elastic_net_figures}
 #| fig-cap: "Elastic-net out-of-fold class-specific metrics."
@@ -824,6 +838,11 @@ write_csv(xgb_per_class, file.path(results_dir, "per_class_metrics.csv"))
 
 
 # Random Forest
+
+The presentation reports the QWK-selected **100-tree** model from the five
+training folds (`mtry = 25`, `min_n = 38`). The optional 1,000-tree refit
+below was not used for the reported Random Forest results.
+
 ```{r}
 # tidymodels and data management
 library(tidyverse)
@@ -944,6 +963,7 @@ ctrl_bayes <- control_bayes(
 
 # Bayesian Tuning --------------------------------------------------------------
 message("Tuning parameters...")
+set.seed(42)
 rf_bayes_results <- tune_bayes(
   rf_wf,
   resamples  = folds,
@@ -956,10 +976,38 @@ rf_bayes_results <- tune_bayes(
 
 saveRDS(rf_bayes_results, here("results", "metrics", "rf_bayes_results.rds"))
 
+best_params <- select_best(rf_bayes_results, metric = "qwk")
+rf_cv_preds <- collect_predictions(
+  rf_bayes_results, parameters = select(best_params, mtry, min_n)
+)
+stopifnot(n_distinct(rf_cv_preds$id) == 5L,
+          nrow(rf_cv_preds) == nrow(train_data),
+          !anyDuplicated(rf_cv_preds$.row))
+rf_macro_f1 <- metric_tweak("rf_macro_f1", f_meas, estimator = "macro")
+rf_macro_recall <- metric_tweak("rf_macro_recall", recall, estimator = "macro")
+rf_report_metrics <- metric_set(qwk, rf_macro_f1, accuracy, rf_macro_recall)
+rf_cv_preds |>
+  group_by(id) |>
+  rf_report_metrics(truth = damage_grade, estimate = .pred_class) |>
+  group_by(.metric) |>
+  summarise(mean = mean(.estimate), .groups = "drop")
+
+rf_cv_preds |>
+  group_by(damage_grade) |>
+  summarise(recall = mean(damage_grade == .pred_class), .groups = "drop")
+
+# Reset the parallel backend when the CV run is done.
+plan(sequential)
+foreach::registerDoSEQ()
+```
+
+## Optional Random Forest refit
+
+```{r rf-optional-holdout}
 # Final Fit --------------------------------------------------------------------
 # Clean up parallelization to maximize final training efficiency
 plan(sequential)
-registerDoSEQ()
+foreach::registerDoSEQ()
 
 best_params <- select_best(rf_bayes_results, metric = "qwk")
 
@@ -991,6 +1039,12 @@ message("Random Forest pipeline complete.")
 
 
 # Support Vector Machine
+
+The saved SVM results use five folds within a stratified 10% subset of the
+training split for both tuning and the reported CV. The final SVM fit uses
+the full training split. The SVM CV scores are therefore not directly
+comparable to scores from folds over the full training split.
+
 ```{r}
 library(tidymodels)
 library(tidyverse)
@@ -1269,33 +1323,134 @@ selection metric. Macro F1 and macro recall provide supporting evidence about
 performance across all three damage classes, while accuracy summarizes overall
 classification performance.
 
-```{r}
-#| label: shared-cv-model-comparison
-#| echo: false
+```{r shared-cv-model-comparison}
+#| eval: true
 
-cv_model_comparison <- readr::read_csv(
-  here::here("results", "metrics", "shared_cv_model_comparison.csv"),
-  show_col_types = FALSE
+# The first four rows are the group's saved comparison (commit 6b56b82).
+# The Random Forest row comes from fold means of the QWK-selected predictions.
+cv_model_comparison <- data.frame(
+  Model = c("Geographic Elastic Net", "XGBoost", "Polynomial SVM",
+            "Multinomial Logistic Regression", "Random Forest"),
+  QWK = c(0.612478, 0.612308, 0.477567, 0.465552, 0.5351600178581846),
+  `Macro F1` = c(0.685660, 0.686684, 0.573310, 0.573473, 0.6334433423642137),
+  Accuracy = c(0.724914, 0.720103, 0.621481, 0.668515, 0.7004124985957285),
+  `Macro recall` = c(0.698351, 0.702411, 0.603034, 0.544202, 0.6044230386710313),
+  check.names = FALSE
 )
-
-cv_model_comparison |>
-  dplyr::mutate(
-    dplyr::across(
-      c(qwk, macro_f1, accuracy, macro_recall),
-      ~ scales::number(.x, accuracy = 0.0001)
-    )
-  ) |>
-  knitr::kable(
-    col.names = c(
-      "Model", "QWK", "Macro F1", "Accuracy", "Macro Recall", "Status"
-    ),
-    caption = "Five-fold training cross-validation comparison of frozen model candidates."
-  )
+knitr::kable(cv_model_comparison, digits = 4,
+             caption = "Five-fold cross-validation on training data.")
 ```
 
-The geographic elastic net and XGBoost currently have nearly identical QWK
-values. The difference is too small to treat either model as clearly superior
-without considering variation across folds and class-specific performance.
-Random-forest results remain pending because comparable cross-validation
-metrics have not yet been committed to the repository. No holdout results are
-used in this comparison or for final candidate selection.
+Geographic Elastic Net and XGBoost were nearly tied on QWK (0.6125 versus
+0.6123). The group selected Geographic Elastic Net on the primary metric;
+the gap does not establish that it is meaningfully better. QWK, macro F1,
+and accuracy are fold means; macro recall uses the aggregation available
+in each model export. The SVM row uses a 10% training subset as noted above.
+No holdout results were used in the comparison or to choose the final model.
+
+# Final Model: Geographic Elastic Net
+
+After model selection, we fit the locked candidate to all 208,480 training
+buildings and evaluated it on the 52,121 buildings in the stratified 20%
+holdout. The fit used penalty 0.003, mixture 0.50, smoothing strength 10,
+and square-root inverse-frequency case weights. We cross-fit the geographic
+encodings for the training rows and applied maps learned from training data
+to the holdout predictors. Holdout labels were used only for scoring.
+
+## Reproduce the final holdout evaluation
+
+Run the following chunk after Data Setup and Preprocessing, from the team
+repository root. It does not repeat model selection.
+
+```{r geographic-elastic-net-holdout-fit}
+library(tidyverse)
+library(tidymodels)
+library(here)
+source(here("models", "mancuso_geography_helpers.R"))
+
+en_split <- new.env()
+load(here("data", "processed", "split_data.RData"), envir = en_split)
+en_train <- en_split$train_data
+en_holdout <- en_split$test_data
+stopifnot(nrow(en_train) == 208480L, nrow(en_holdout) == 52121L,
+          !any(en_holdout$building_id %in% en_train$building_id))
+
+en_encoded <- crossfit_geography(en_train, prior_n = 10, v = 5, seed = 9942)
+en_maps <- build_geography_maps(en_train, prior_n = 10)
+en_weighted <- add_power_weights(en_encoded, reference_data = en_encoded,
+                                 power = 0.5)
+en_spec <- multinom_reg(penalty = 0.003, mixture = 0.50) |>
+  set_engine("glmnet", standardize = FALSE) |>
+  set_mode("classification")
+en_final <- workflow() |>
+  add_recipe(make_geographic_recipe(en_weighted)) |>
+  add_model(en_spec) |>
+  add_case_weights(class_weights) |>
+  fit(data = en_weighted)
+
+en_holdout_x <- apply_geography_maps(select(en_holdout, -damage_grade), en_maps)
+en_predictions <- predict(en_final, new_data = en_holdout_x, type = "class")
+stopifnot(nrow(en_predictions) == nrow(en_holdout),
+          !anyNA(en_predictions$.pred_class))
+en_scored <- bind_cols(select(en_holdout, building_id, damage_grade),
+                       en_predictions)
+geographic_overall_metrics(en_scored)
+geographic_class_metrics(en_scored)
+```
+
+## Saved holdout results shown in the presentation
+
+```{r geographic-elastic-net-holdout-results}
+#| eval: true
+
+# Saved from the locked candidate's one-time evaluation on the 20% holdout.
+en_holdout_results <- data.frame(
+  Metric = c("Quadratic weighted kappa", "Accuracy", "Macro F1", "Macro recall"),
+  Estimate = c(0.6099899085158291, 0.7257727211680512,
+               0.6831894332138431, 0.6962429043946919)
+)
+knitr::kable(en_holdout_results, digits = 4, caption = "Final holdout metrics.")
+```
+
+```{r geographic-elastic-net-holdout-recall}
+#| eval: true
+
+en_holdout_by_grade <- data.frame(
+  `Damage grade` = c("Low", "Medium", "High"),
+  Buildings = c(4950L, 29649L, 17522L),
+  `Correctly identified` = c(3196L, 22851L, 11781L),
+  check.names = FALSE
+)
+stopifnot(sum(en_holdout_by_grade$Buildings) == 52121L)
+en_holdout_by_grade$Recall <- sprintf("%.1f%%", 100 *
+  en_holdout_by_grade$`Correctly identified` / en_holdout_by_grade$Buildings)
+knitr::kable(en_holdout_by_grade, caption = "Final holdout recall by damage grade.")
+```
+
+Holdout QWK was 0.6100 and accuracy was 72.58%. The model correctly identified
+77.1% of medium-damage buildings, compared with 64.6% for low damage and 67.2%
+for high damage. Although aggregate QWK was close to the training CV score,
+the model still missed about one in three high-damage buildings.
+
+# References, Work Distribution, and AI Disclosure
+
+**References.** The [DS-6030 Richter Earthquake project](https://gedeck.github.io/DS-6030/2026-FA/projects/richter_earthquake/Richter-Earthquake-Project.html)
+(accessed December 6, 2026) describes the prediction task and dataset. The analysis uses the supplied
+`train_values.csv` and `train_labels.csv`. Data preparation and modeling
+use [Tidyverse](https://www.tidyverse.org/) and
+[Tidymodels](https://www.tidymodels.org/) (accessed December 6, 2026).
+The [team repository](https://github.com/TomACShaw/ds6030_final) contains
+the shared preprocessing, modeling scripts, and original result exports.
+
+**Modeling work distribution.** Alex Chang led multinomial logistic regression,
+Dan Clark led XGBoost, Gina Mancuso led Geographic Elastic Net, Kris Miller
+led SVM, and Tom Shaw developed the original Random Forest workflow. Gina
+also reran the Random Forest CV workflow and assembled the final comparison
+and Elastic Net holdout results for the presentation.
+
+**AI disclosure.** Gina Mancuso used OpenAI Codex (ChatGPT) to help develop
+and check the geographic Elastic Net R workflow, rerun and summarize
+Random Forest cross-validation from the team's existing workflow, write the
+final holdout evaluation code, check the Quarto source and organize the saved
+results, and draft or revise presentation slides and speaker notes. The
+reported model scores are from the R runs and saved predictions.
